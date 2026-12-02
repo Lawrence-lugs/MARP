@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from marp.compile.compile import QrAccNodeCode, traverse_and_compile_nx_graph
+from marp.compile.compile import QrAccNodeCode, WeightLoadTrace, traverse_and_compile_nx_graph
 
 __all__ = [
     "QrAccNodeCode",
+    "WeightLoadTrace",
     "traverse_and_compile_nx_graph",
 ]

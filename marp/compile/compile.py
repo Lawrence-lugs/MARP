@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+from dataclasses import dataclass
 
 import numpy as np
 import onnx
@@ -36,6 +37,13 @@ from marp.constants import (
 )
 from marp.mapping import core
 from marp.onnx_tools import onnx_utils
+
+
+@dataclass(frozen=True)
+class WeightLoadTrace:
+    decision: core.WeightLoadDecision
+    payload_words: tuple[int, ...]
+
 
 class QrAccNodeCode(object):
     '''
@@ -285,11 +293,13 @@ class QrAccNodeCode(object):
         config_write_address: str = CSR_BASE_ADDR_HEX,
         end: bool = True,
         preserve_ifmap: bool = False,
+        *,
+        weight_payload: list[int] | None = None,
     ) -> list[str]:
         '''
         Compile the node into a list of assembly instructions for QRAcc.
         include_ifmap_writes: bool, whether to include ifmap writes in the output.
-        solo: bool, whether to compile the node as a standalone unit (default True).
+        weight_payload: when provided, receives the emitted 32-bit weight words.
         '''
         # print(f"Compiling node {self.mapped_node.node_id}:{self.mapped_node.name} for QRAcc...")
 
@@ -302,7 +312,10 @@ class QrAccNodeCode(object):
                 commands += make_trigger_write('TRIGGER_LOADWEIGHTS_DIGITAL', write_address=config_write_address)
             else:
                 commands += make_trigger_write('TRIGGER_LOADWEIGHTS', write_address=config_write_address)
-            commands += write_array_to_asm(self._get_weight_data()) 
+            weight_writes = write_array_to_asm(self._get_weight_data())
+            commands += weight_writes
+            if weight_payload is not None:
+                weight_payload.extend(int(command.rsplit(" ", 1)[1], 16) for command in weight_writes)
         
         # Writing to the scaler is not optional
         commands += make_trigger_write('TRIGGER_LOAD_SCALER', write_address=config_write_address)
@@ -532,9 +545,11 @@ def traverse_and_compile_nx_graph(
     dwc_core_size: int = 32,
     until        : int = None,
     starting     : int = 0,
-    packer = None
+    packer = None,
+    *,
+    weight_trace: list[WeightLoadTrace] | None = None,
 ):
-    
+    """Compile a split-graph range from cold and optionally record its weight loads."""
     u_nx_mapping = core.NxModelMapping(
         nx_model,
         imc_core_size=imc_core_size,
@@ -546,9 +561,13 @@ def traverse_and_compile_nx_graph(
         until = len(nx_model.graph.node)
     commands = []
 
-    prev_bin_id = None
+    node_ids = range(len(nx_model.graph.node))[starting:until]
+    decisions = core.replay_weight_loads(
+        node for node in u_nx_mapping.mapped_nodes if node.node_id in node_ids
+    )
     current_loaded_ifmap_name = None
-    for node_id,nx_node in enumerate(nx_model.graph.node[starting:until]):
+    for node_id in node_ids:
+        nx_node = nx_model.graph.node[node_id]
         
         readout = check_if_any_consumers_are_noncompilable(nx_model, nx_node)
         next_node = nx_model.graph.node[node_id + 1] if node_id + 1 < len(nx_model.graph.node) else None
@@ -565,6 +584,7 @@ def traverse_and_compile_nx_graph(
                 ws_core_size  = dwc_core_size,
                 nx_model      = nx_model
             )
+            decision = next(decisions)
 
             preserve_ifmap = False
             if is_nx_node_compilable(next_node) and next_node.input[0] == u_code.inputs[0]:
@@ -590,8 +610,9 @@ def traverse_and_compile_nx_graph(
                 print(f"{nx_node.name} is followed by a non-compilable node, so it will write the ofmap to external memory.")
                 commands += [f'NODE {nx_node.name} (id={u_code.mapped_node.node_id}) will write ofmap ({u_code.outputs[0]}) into external memory']
 
-            if u_code.mapped_node.bin_id is not None:
-                if u_code.mapped_node.bin_id != prev_bin_id:
+            prev_bin_id = decision.previous_bin_id
+            if decision.bin_id is not None:
+                if decision.load_weights:
                     print(f"Rewriting bin {nx_node.name} as bin changed from {prev_bin_id} to {u_code.mapped_node.bin_id}...")
                     commands += [f'NODE {nx_node.name} (id={u_code.mapped_node.node_id}) will rewrite the bin from {prev_bin_id} to {u_code.mapped_node.bin_id}']
                 else:
@@ -605,15 +626,17 @@ def traverse_and_compile_nx_graph(
                     
             # commands += [u_code.__repr__()]
             commands += ['ENDINFO']
+            weight_payload: list[int] = []
             commands += u_code.compile(
                 include_ifmap_writes = (u_code.inputs[0] != current_loaded_ifmap_name) ,
-                write_weights        = u_code.mapped_node.bin_id                       != prev_bin_id,
+                write_weights        = decision.load_weights,
                 add_read             = readout,
                 end                  = False ,
                 preserve_ifmap       = preserve_ifmap ,
+                weight_payload       = weight_payload if weight_trace is not None else None,
             )
-
-            prev_bin_id = u_code.mapped_node.bin_id if not u_code.mapped_node.depthwise else prev_bin_id  # If the node is depthwise, we don't change the bin id, as it will be the same as the previous node
+            if weight_trace is not None:
+                weight_trace.append(WeightLoadTrace(decision, tuple(weight_payload)))
         
             if not preserve_ifmap:
                 current_loaded_ifmap_name = u_code.outputs[0]
@@ -622,8 +645,6 @@ def traverse_and_compile_nx_graph(
             print(f'Skipping {nx_node.name} as it is not compilable...')
 
     commands += ['END'] 
-    prev_node = nx_node
-
     return commands
 
 def get_info_command(u_code):

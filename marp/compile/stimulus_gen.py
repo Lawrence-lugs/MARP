@@ -38,6 +38,7 @@ def kernel_to_writes(kernel, channels, hexes=True):
         kernel_packed = vhex3(kernel_flat, hexits=2)
         kernel_writes = []
     else:
+        kernel_flat = kernel_flat.astype(np.uint32)
         kernel_writes = np.zeros(kernel_flat.shape[0], dtype=np.uint32)
     for i in range(kernel_flat.shape[0]):
         if hexes:

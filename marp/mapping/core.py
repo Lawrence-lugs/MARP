@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+
 from marp.mapping import packer_utils as pu
 from marp.onnx_tools import onnx_splitter
 from marp.constants import DEFAULT_CORE_SIZE, DWC_CORE_SIZE
@@ -434,11 +437,37 @@ class NxModelMapping:
         self.plot()
         return f"NxModelMapping(nbins={self.nbins}, core_size={self.core_size})"
 
+@dataclass(frozen=True)
+class WeightLoadDecision:
+    node_id: int
+    node_name: str
+    bin_id: int | None
+    previous_bin_id: int | None
+
+    @property
+    def load_weights(self) -> bool:
+        return self.bin_id is None or self.bin_id != self.previous_bin_id
+
+
+def replay_weight_loads(nodes: Iterable[MappedNode]) -> Iterator[WeightLoadDecision]:
+    """Replay a cold single AIMC array in the given execution order.
+
+    WSAcc nodes have no AIMC bin. They load their own weights and leave the
+    resident AIMC bin in place.
+    """
+    resident_bin_id = None
+    for node in nodes:
+        yield WeightLoadDecision(node.node_id, node.name, node.bin_id, resident_bin_id)
+        if node.bin_id is not None:
+            resident_bin_id = node.bin_id
+
+
 class QRAccModel:
     """Analytical cost model for a QRAcc accelerator.
 
     Computes weight-bin utilisation and predicts the number of weight
-    rewrites during a full-model inference using an LFU eviction policy.
+    rewrites during a full-model inference. Single-array predictions follow
+    compiler order. Multiple arrays use an LFU eviction policy.
 
     Args:
         packed_cgraph: A fully packed :class:`NxModelMapping`.
@@ -471,6 +500,18 @@ class QRAccModel:
         self.utilization = total_matrix_area / total_core_area
 
     def predict_weight_rewrites(self, num_cores=1): 
+        if num_cores == 1:
+            times_written = dict.fromkeys(range(self.total_bins), 0)
+            write_list = {}
+            for decision in replay_weight_loads(self.packed_cgraph.mapped_nodes):
+                if decision.bin_id is not None and decision.load_weights:
+                    times_written[decision.bin_id] += 1
+                    write_list[len(write_list) + 1] = decision.bin_id
+            self.weight_bin_writes = len(write_list)
+            self.weight_times_written = times_written
+            self.weight_write_list = write_list
+            return self.weight_bin_writes
+
         current_bins = {i:None for i in range(num_cores)}
         bin_uses = {i:0 for i in range(num_cores)}
         bin_writes = 1
